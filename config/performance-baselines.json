@@ -1,0 +1,4 @@
+{
+  "offer_accept_p50_ms": 3000,
+  "match_latency_p50_ms": 1500
+}
