@@ -58,8 +58,30 @@ if (typeof helmet === 'function') {
       directives: {
         defaultSrc: [cspDefault],
         scriptSrc: ["'self'","'unsafe-inline'"].concat((process.env.CSP_SCRIPT_SRC||'').split(',').filter(Boolean)),
-        connectSrc: ["'self'"].concat((process.env.CSP_CONNECT_SRC||'').split(',').filter(Boolean)),
-        imgSrc: ["'self'","data:","blob:"],
+        connectSrc: (function(){
+          const extras = (process.env.CSP_CONNECT_SRC||'').split(',').map(s=>s.trim()).filter(Boolean);
+          const base = ["'self'"];
+          if (!extras.length && process.env.NODE_ENV !== 'production') {
+            // Allow OSM tile subdomains during development
+            base.push('https://*.tile.openstreetmap.org');
+          } else {
+            base.push(...extras);
+          }
+          return base;
+        })(),
+        // Allow images from self, data/blob, and optional overrides. In dev, include OSM tiles and unpkg for Leaflet icons.
+        imgSrc: (function(){
+          const extras = (process.env.CSP_IMG_SRC||'').split(',').map(s=>s.trim()).filter(Boolean);
+          const base = ["'self'","data:","blob:"];
+          if (!extras.length && process.env.NODE_ENV !== 'production') {
+            // Dev-friendly defaults for Leaflet map tiles and marker icons
+            base.push('https://*.tile.openstreetmap.org');
+            base.push('https://unpkg.com');
+          } else {
+            base.push(...extras);
+          }
+          return base;
+        })(),
         objectSrc: ["'none'"],
         frameAncestors: ["'none'"],
         upgradeInsecureRequests: []
@@ -123,13 +145,59 @@ app.use(logger.pinoHttpMiddleware());
 // Routes above ... existing route registrations
 // CORS allowlist (comma-separated in CORS_ALLOWLIST). Dev UX improvement: if unset and not production, allow all.
 const allowlist = (process.env.CORS_ALLOWLIST || '').split(',').map(s=>s.trim()).filter(Boolean);
+const isDevEnv = process.env.NODE_ENV !== 'production';
+// Always allow Vite dev server origins in development to prevent accidental blocks
+const isDevViteOrigin = (o) => !!o && isDevEnv && /^(https?:\/\/(localhost|127\.0\.0\.1):(5174|5173))$/.test(o);
+// Support wildcard host entries like "*.pages.dev" or "https://*.example.com" in allowlist
+function parseCorsAllowlist(raw) {
+  const exact = new Set();
+  const wildcardHosts = new Set(); // host suffixes without leading *.
+  let hasStar = false;
+  for (const ent of raw) {
+    if (!ent) continue;
+    if (ent === '*') { hasStar = true; continue; }
+    try {
+      if (ent.includes('://')) {
+        const u = new URL(ent);
+        const host = u.host || '';
+        if (host.startsWith('*.')) {
+          wildcardHosts.add(host.slice(2));
+        } else {
+          exact.add(`${u.protocol}//${u.host}`);
+        }
+      } else if (ent.startsWith('*.')) {
+        wildcardHosts.add(ent.slice(2));
+      } else if (/^[A-Za-z0-9.-]+(?::\d+)?$/.test(ent)) {
+        // Host (optionally with port) without scheme -> treat as wildcard suffix match
+        wildcardHosts.add(ent.replace(/^\*\./, ''));
+      } else {
+        // Fallback to exact comparison against provided string
+        exact.add(ent);
+      }
+    } catch { exact.add(ent); }
+  }
+  return { exact, wildcardHosts, hasStar };
+}
+const corsLists = parseCorsAllowlist(allowlist);
+function isAllowedOrigin(origin) {
+  if (!origin) return true; // same-origin or curl
+  if (isDevViteOrigin(origin)) return true;
+  if (corsLists.hasStar) return true;
+  if (corsLists.exact.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    const host = u.host || '';
+    for (const suffix of corsLists.wildcardHosts) {
+      if (host === suffix || host.endsWith('.' + suffix)) return true;
+    }
+  } catch {}
+  return false;
+}
 app.use(cors({ origin: (origin, cb) => {
   // No Origin header (curl / same-origin) always allowed
   if (!origin) return cb(null, true);
-  // Wildcard explicit
-  if (allowlist.includes('*')) return cb(null, true);
-  // Explicitly listed
-  if (allowlist.length && allowlist.includes(origin)) return cb(null, true);
+  // Centralized allow evaluation (supports wildcard hosts)
+  if (isAllowedOrigin(origin)) return cb(null, true);
   // Empty allowlist: in dev default to allow, in prod block
   if (!allowlist.length) {
     if (process.env.NODE_ENV !== 'production') {
@@ -147,8 +215,7 @@ app.use(cors({ origin: (origin, cb) => {
 app.options('*', cors({
   origin: (origin, cb) => {
     if (!origin) return cb(null, true);
-    if (allowlist.includes('*')) return cb(null, true);
-    if (allowlist.length && allowlist.includes(origin)) return cb(null, true);
+    if (isAllowedOrigin(origin)) return cb(null, true);
     if (!allowlist.length) {
       if (process.env.NODE_ENV !== 'production') return cb(null, true);
       return cb(new Error('CORS_NOT_ALLOWED'));
@@ -256,8 +323,10 @@ app.get('/api/v1/geocode', rateLimitMw({
     const ccRaw = (req.query.country || req.query.countrycodes || 'ng');
     const countrycodes = Array.isArray(ccRaw) ? ccRaw[0] : ccRaw;
     const url = `https://nominatim.openstreetmap.org/search`;
-    const axios = require('axios');
-    const resp = await axios.get(url, {
+    // Cast to any to avoid ESM/CJS type ambiguity under checkJs
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const axiosAny = /** @type {any} */ (require('axios'));
+    const resp = await (axiosAny.get ? axiosAny.get(url, {
       params: { format: 'json', limit, addressdetails: 1, countrycodes, q: q.trim() },
       headers: {
         'User-Agent': process.env.GEOCODE_USER_AGENT || 'ride-hailing-app/1.0 (geocode proxy) ',
@@ -265,7 +334,7 @@ app.get('/api/v1/geocode', rateLimitMw({
         'Accept': 'application/json'
       },
       timeout: parseInt(process.env.GEOCODE_TIMEOUT_MS || '8000', 10)
-    });
+    }) : axiosAny({ method:'GET', url, params: { format: 'json', limit, addressdetails: 1, countrycodes, q: q.trim() }, headers: { 'User-Agent': process.env.GEOCODE_USER_AGENT || 'ride-hailing-app/1.0 (geocode proxy) ', 'Accept-Language': req.headers['accept-language'] || 'en', 'Accept': 'application/json' }, timeout: parseInt(process.env.GEOCODE_TIMEOUT_MS || '8000', 10) }));
     return res.json(resp.data);
   } catch (e) {
     req.log?.warn({ err: e?.message }, 'geocode_proxy_failed');
@@ -554,8 +623,8 @@ app.get('/internal/redis/geo-smoke', internalAuth, async (req, res) => {
     const st = redis.status();
     if (!st.enabled) return res.json({ enabled:false, ok:true, message:'disabled' });
     if (!st.ready) return res.status(503).json({ enabled: st.enabled, ready: st.ready, ok:false, message:'client not ready' });
-    const lat = parseFloat(req.query.lat) || 6.5244;
-    const lng = parseFloat(req.query.lng) || 3.3792;
+    const lat = parseFloat(String(req.query.lat || '6.5244'));
+    const lng = parseFloat(String(req.query.lng || '3.3792'));
     const key = 'smoke:geo:test';
     const member = `driver:${Date.now()%100000}`;
     await redis.geoAdd(key, { longitude: lng, latitude: lat, member });
